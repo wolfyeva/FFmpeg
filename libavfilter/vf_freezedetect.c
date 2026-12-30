@@ -21,6 +21,7 @@
  * video freeze detection filter
  */
 
+#include "libavutil/common.h"
 #include "libavutil/imgutils.h"
 #include "libavutil/opt.h"
 #include "libavutil/pixdesc.h"
@@ -99,8 +100,10 @@ static int config_input(AVFilterLink *inlink)
 
     for (int plane = 0; plane < 4; plane++) {
         ptrdiff_t line_size = av_image_get_linesize(inlink->format, inlink->w, plane);
+        const int shift = (plane == 1 || plane == 2) ? pix_desc->log2_chroma_h : 0;
+
         s->width[plane] = line_size >> (s->bitdepth > 8);
-        s->height[plane] = inlink->h >> ((plane == 1 || plane == 2) ? pix_desc->log2_chroma_h : 0);
+        s->height[plane] = AV_CEIL_RSHIFT(inlink->h, shift);
     }
 
     s->sad = ff_scene_sad_get_fn(s->bitdepth);
