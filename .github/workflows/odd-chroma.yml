@@ -1,0 +1,37 @@
+name: Check freezedetect odd-height chroma
+on:
+  push:
+    branches: [checks/freezedetect-odd-height]
+permissions:
+  contents: read
+jobs:
+  reproduce:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: d5f3aa36f4cf617d1ebf28811e1e1098ac0d6b6f
+          persist-credentials: false
+      - name: Compile upstream ffprobe
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "d5f3aa36f4cf617d1ebf28811e1e1098ac0d6b6f"
+          ./configure --disable-autodetect --disable-doc --disable-debug --disable-network --disable-x86asm --disable-everything --enable-gpl --enable-indev=lavfi --enable-decoder=wrapped_avframe,rawvideo --enable-filter=nullsrc,format,geq,freezedetect,mptestsrc,scale,showinfo --enable-protocol=file,pipe --enable-muxer=null --enable-encoder=wrapped_avframe --enable-swscale
+          make -j"$(nproc)" ffprobe >"$RUNNER_TEMP/make.log" || { tail -50 "$RUNNER_TEMP/make.log"; exit 1; }
+          ./ffprobe -version
+      - name: Compare the last changing chroma row in odd and even heights
+        run: |
+          set -euo pipefail
+          check() {
+            ./ffprobe -hide_banner -of compact=p=0 -show_entries frame=pts:frame_tags -bitexact -f lavfi "$1" | tee "$RUNNER_TEMP/$2"
+          }
+          input='nullsrc=s=64x17:r=1:d=5,format=yuv420p,geq=lum=128:cb=64+64*eq(Y\,H-1)*min(N\,2):cr=128,freezedetect=n=0:d=2'
+          check "$input" odd
+          check "${input/64x17/64x18}" even
+          check "${input/,freezedetect/,showinfo,freezedetect}" visible
+          grep -Fx 'pts=2|tag:lavfi.freezedetect.freeze_start=0' "$RUNNER_TEMP/odd"
+          grep -Fx 'pts=4|tag:lavfi.freezedetect.freeze_start=2' "$RUNNER_TEMP/even"
+          test "$(wc -l < "$RUNNER_TEMP/odd")" = 5
+          test "$(wc -l < "$RUNNER_TEMP/even")" = 5
+          git diff --exit-code
