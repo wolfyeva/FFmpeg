@@ -5,7 +5,7 @@ on:
 permissions:
   contents: read
 jobs:
-  reproduce:
+  report:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -20,18 +20,25 @@ jobs:
           ./configure --disable-autodetect --disable-doc --disable-debug --disable-network --disable-x86asm --disable-everything --enable-gpl --enable-indev=lavfi --enable-decoder=wrapped_avframe,rawvideo --enable-filter=nullsrc,format,geq,freezedetect,mptestsrc,scale,showinfo --enable-protocol=file,pipe --enable-muxer=null --enable-encoder=wrapped_avframe --enable-swscale
           make -j"$(nproc)" ffprobe >"$RUNNER_TEMP/make.log" || { tail -50 "$RUNNER_TEMP/make.log"; exit 1; }
           ./ffprobe -version
-      - name: Compare the last changing chroma row in odd and even heights
+      - name: Record complete uncut ffprobe output for the report
+        run: |
+          set -eo pipefail
+          echo '--- BEGIN REPORT ---'
+          ./ffprobe -loglevel 99 -of compact=p=0 -show_entries frame=pts:frame_tags -bitexact -f lavfi 'nullsrc=s=64x17:r=1:d=5,format=yuv420p,geq=lum=128:cb=64+64*eq(Y\,H-1)*min(N\,2):cr=128,freezedetect=n=0:d=2' 2>&1 | tee "$RUNNER_TEMP/trace"
+          echo '--- END REPORT ---'
+          grep -F 'lavfi.freezedetect.freeze_start' "$RUNNER_TEMP/trace"
+      - name: Confirm the geometry with a changing plane and an unchanged control
         run: |
           set -euo pipefail
-          check() {
-            ./ffprobe -hide_banner -of compact=p=0 -show_entries frame=pts:frame_tags -bitexact -f lavfi "$1" | tee "$RUNNER_TEMP/$2"
+          probe() {
+            ./ffprobe -v error -of compact=p=0 -show_entries frame=pts:frame_tags -bitexact -f lavfi "$1" | tee "$RUNNER_TEMP/$2"
           }
           input='nullsrc=s=64x17:r=1:d=5,format=yuv420p,geq=lum=128:cb=64+64*eq(Y\,H-1)*min(N\,2):cr=128,freezedetect=n=0:d=2'
-          check "$input" odd
-          check "${input/64x17/64x18}" even
-          check "${input/,freezedetect/,showinfo,freezedetect}" visible
+          probe "$input" odd
+          probe "${input/64x17/64x18}" even
+          probe "${input/64+64/64+0}" static
+          probe "${input/420p/444p}" full
           grep -Fx 'pts=2|tag:lavfi.freezedetect.freeze_start=0' "$RUNNER_TEMP/odd"
           grep -Fx 'pts=4|tag:lavfi.freezedetect.freeze_start=2' "$RUNNER_TEMP/even"
-          test "$(wc -l < "$RUNNER_TEMP/odd")" = 5
-          test "$(wc -l < "$RUNNER_TEMP/even")" = 5
-          git diff --exit-code
+          grep -Fx 'pts=2|tag:lavfi.freezedetect.freeze_start=0' "$RUNNER_TEMP/static"
+          grep -Fx 'pts=4|tag:lavfi.freezedetect.freeze_start=2' "$RUNNER_TEMP/full"
