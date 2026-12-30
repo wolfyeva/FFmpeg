@@ -5,21 +5,43 @@ on:
 permissions:
   contents: read
 jobs:
-  regression:
+  report:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: d5f3aa36f4cf617d1ebf28811e1e1098ac0d6b6f
+          ref: f5a9bf54e88d0b2158676daa7da0924e0c4427b5
           persist-credentials: false
       - name: Compile upstream ffprobe
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "d5f3aa36f4cf617d1ebf28811e1e1098ac0d6b6f"
+          test "$(git rev-parse HEAD)" = "f5a9bf54e88d0b2158676daa7da0924e0c4427b5"
           ./configure --disable-autodetect --disable-doc --disable-debug --disable-network --disable-x86asm --disable-everything --enable-gpl --enable-indev=lavfi --enable-decoder=wrapped_avframe,rawvideo --enable-filter=nullsrc,format,geq,freezedetect,mptestsrc,scale,showinfo --enable-protocol=file,pipe --enable-muxer=null --enable-encoder=wrapped_avframe --enable-swscale
           make -j"$(nproc)" ffprobe >"$RUNNER_TEMP/make.log" || { tail -50 "$RUNNER_TEMP/make.log"; exit 1; }
           ./ffprobe -version
+      - name: Record complete uncut ffprobe output for the report
+        run: |
+          set -eo pipefail
+          echo '--- BEGIN REPORT ---'
+          ./ffprobe -loglevel 99 -of compact=p=0 -show_entries frame=pts:frame_tags -bitexact -f lavfi 'nullsrc=s=64x17:r=1:d=5,format=yuv420p,geq=lum=128:cb=64+64*eq(Y\,H-1)*min(N\,2):cr=128,freezedetect=n=0:d=2' 2>&1 | tee "$RUNNER_TEMP/trace"
+          echo '--- END REPORT ---'
+          grep -F 'lavfi.freezedetect.freeze_start' "$RUNNER_TEMP/trace"
+      - name: Confirm the geometry with a changing plane and an unchanged control
+        run: |
+          set -euo pipefail
+          probe() {
+            ./ffprobe -v error -of compact=p=0 -show_entries frame=pts:frame_tags -bitexact -f lavfi "$1" | tee "$RUNNER_TEMP/$2"
+          }
+          input='nullsrc=s=64x17:r=1:d=5,format=yuv420p,geq=lum=128:cb=64+64*eq(Y\,H-1)*min(N\,2):cr=128,freezedetect=n=0:d=2'
+          probe "$input" odd
+          probe "${input/64x17/64x18}" even
+          probe "${input/64+64/64+0}" static
+          probe "${input/420p/444p}" full
+          grep -Fx 'pts=2|tag:lavfi.freezedetect.freeze_start=0' "$RUNNER_TEMP/odd"
+          grep -Fx 'pts=4|tag:lavfi.freezedetect.freeze_start=2' "$RUNNER_TEMP/even"
+          grep -Fx 'pts=2|tag:lavfi.freezedetect.freeze_start=0' "$RUNNER_TEMP/static"
+          grep -Fx 'pts=4|tag:lavfi.freezedetect.freeze_start=2' "$RUNNER_TEMP/full"
       - name: Exercise the existing FATE case and confirm the new case detects the bug
         run: |
           set -euo pipefail
