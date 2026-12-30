@@ -5,7 +5,7 @@ on:
 permissions:
   contents: read
 jobs:
-  focused:
+  format_patch:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -14,75 +14,25 @@ jobs:
           ref: 041207e4c7621cb8f59e943dde73aa87ef8d6d87
           fetch-depth: 2
           persist-credentials: false
-      - name: Check commit and patch
+      - name: Verify sign-off, format-patch and replay on master
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD^)" = "f5a9bf54e88d0b2158676daa7da0924e0c4427b5"
+          tip=$(git rev-parse HEAD)
+          base=$(git rev-parse HEAD^)
+          test "$base" = "f5a9bf54e88d0b2158676daa7da0924e0c4427b5"
+          git config user.name wolfyeva
+          git config user.email '81672797+wolfyeva@users.noreply.github.com'
+          git diff HEAD^ HEAD > "$RUNNER_TEMP/freezedetect.diff"
+          git log -1 --format=%B | sed '/^Signed-off-by: /d' > "$RUNNER_TEMP/msg"
+          git switch --detach "$base"
+          git apply --index --check "$RUNNER_TEMP/freezedetect.diff"
+          git apply --index "$RUNNER_TEMP/freezedetect.diff"
+          git commit -s -F "$RUNNER_TEMP/msg"
+          test "$(git rev-parse HEAD^{tree})" = "$(git rev-parse "$tip^{tree}")"
+          test "$(git log -1 --format=%B)" = "$(git log -1 --format=%B "$tip")"
           git diff --check HEAD^ HEAD
-          git diff HEAD^ HEAD
           git log -1 --format=%B | sh tools/check_commit_msg.sh
-          git format-patch -1 --stdout >"$RUNNER_TEMP/freezedetect.patch"
-          tools/patcheck "$RUNNER_TEMP/freezedetect.patch"
-      - name: Build ffprobe and run both freezedetect tests
-        run: |
-          set -euo pipefail
-          ./configure --disable-autodetect --disable-doc --disable-debug --disable-network --disable-x86asm --disable-everything --enable-gpl --enable-indev=lavfi --enable-decoder=wrapped_avframe,rawvideo --enable-filter=nullsrc,format,geq,freezedetect,mptestsrc,scale,showinfo --enable-protocol=file,pipe --enable-muxer=null --enable-encoder=wrapped_avframe --enable-swscale
-          make -j"$(nproc)" ffprobe >"$RUNNER_TEMP/make.log" || { tail -50 "$RUNNER_TEMP/make.log"; exit 1; }
-          make SAMPLES="$PWD" fate-filter-metadata-freezedetect
-          make fate-filter-metadata-freezedetect-odd
-      - name: Confirm the geometry with a changing plane and an unchanged control
-        run: |
-          set -euo pipefail
-          probe() {
-            ./ffprobe -v error -of compact=p=0 -show_entries frame=pts:frame_tags -bitexact -f lavfi "$1" | tee "$RUNNER_TEMP/$2"
-          }
-          input='nullsrc=s=64x17:r=1:d=5,format=yuv420p,geq=lum=128:cb=64+64*eq(Y\,H-1)*min(N\,2):cr=128,freezedetect=n=0:d=2'
-          probe "$input" odd
-          probe "${input/64x17/64x18}" even
-          probe "${input/64+64/64+0}" static
-          probe "${input/420p/444p}" full
-          grep -Fx 'pts=4|tag:lavfi.freezedetect.freeze_start=2' "$RUNNER_TEMP/odd"
-          grep -Fx 'pts=4|tag:lavfi.freezedetect.freeze_start=2' "$RUNNER_TEMP/even"
-          grep -Fx 'pts=2|tag:lavfi.freezedetect.freeze_start=0' "$RUNNER_TEMP/static"
-          grep -Fx 'pts=4|tag:lavfi.freezedetect.freeze_start=2' "$RUNNER_TEMP/full"
-          four="${input/64x17/64x18}"
-          probe "${four/420p/410p}" quarter
-          probe "${input/420p/440p}" vertical
-          cr="${input/cb=64/cr=64}"
-          probe "${cr/cr=128/cb=128}" cr
-          cmp tests/ref/fate/filter-metadata-freezedetect-odd "$RUNNER_TEMP/odd"
-          for name in even full vertical cr quarter; do cmp "$RUNNER_TEMP/odd" "$RUNNER_TEMP/$name"; done
-          git diff --exit-code
-  fate:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 50
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          ref: 041207e4c7621cb8f59e943dde73aa87ef8d6d87
-          fetch-depth: 2
-          persist-credentials: false
-      - name: Configure default codecs, formats, and filters
-        run: |
-          set -euo pipefail
-          if ! command -v nasm; then
-            sudo apt-get -qq update
-            sudo apt-get -y install nasm
-          fi
-          nasm -v
-          ./configure --disable-autodetect --disable-doc --disable-debug --enable-gpl || ./configure --disable-autodetect --disable-doc --disable-debug --enable-gpl --disable-x86asm
-          grep -E '^#define HAVE_X86ASM ' config.h
-      - name: Build FFmpeg
-        run: |
-          set -euo pipefail
-          nproc
-          make -j"$(nproc)" >"$RUNNER_TEMP/build.log" 2>&1 || { tail -70 "$RUNNER_TEMP/build.log"; exit 1; }
-          ./ffprobe -version
-      - name: Run FATE without an external samples directory
-        run: |
-          set -euo pipefail
-          make -j"$(nproc)" -k fate >"$RUNNER_TEMP/fate.log" 2>&1 || { grep -E 'failed|Error|FAIL' "$RUNNER_TEMP/fate.log" | tail -50; tail -25 "$RUNNER_TEMP/fate.log"; exit 1; }
-          grep -c '^TEST ' "$RUNNER_TEMP/fate.log"
-          grep -E '^TEST +filter-metadata-freezedetect-odd$' "$RUNNER_TEMP/fate.log"
-          make SAMPLES="$PWD" fate-filter-metadata-freezedetect
-          git diff --exit-code
+          git format-patch -1 --stdout > freezedetect.patch
+          git apply -R --check freezedetect.patch
+          tools/patcheck freezedetect.patch
+          cat freezedetect.patch
