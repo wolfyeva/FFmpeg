@@ -5,7 +5,7 @@ on:
 permissions:
   contents: read
 jobs:
-  report:
+  regression:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -20,25 +20,34 @@ jobs:
           ./configure --disable-autodetect --disable-doc --disable-debug --disable-network --disable-x86asm --disable-everything --enable-gpl --enable-indev=lavfi --enable-decoder=wrapped_avframe,rawvideo --enable-filter=nullsrc,format,geq,freezedetect,mptestsrc,scale,showinfo --enable-protocol=file,pipe --enable-muxer=null --enable-encoder=wrapped_avframe --enable-swscale
           make -j"$(nproc)" ffprobe >"$RUNNER_TEMP/make.log" || { tail -50 "$RUNNER_TEMP/make.log"; exit 1; }
           ./ffprobe -version
-      - name: Record complete uncut ffprobe output for the report
-        run: |
-          set -eo pipefail
-          echo '--- BEGIN REPORT ---'
-          ./ffprobe -loglevel 99 -of compact=p=0 -show_entries frame=pts:frame_tags -bitexact -f lavfi 'nullsrc=s=64x17:r=1:d=5,format=yuv420p,geq=lum=128:cb=64+64*eq(Y\,H-1)*min(N\,2):cr=128,freezedetect=n=0:d=2' 2>&1 | tee "$RUNNER_TEMP/trace"
-          echo '--- END REPORT ---'
-          grep -F 'lavfi.freezedetect.freeze_start' "$RUNNER_TEMP/trace"
-      - name: Confirm the geometry with a changing plane and an unchanged control
+      - name: Exercise the existing FATE case and confirm the new case detects the bug
         run: |
           set -euo pipefail
-          probe() {
-            ./ffprobe -v error -of compact=p=0 -show_entries frame=pts:frame_tags -bitexact -f lavfi "$1" | tee "$RUNNER_TEMP/$2"
-          }
-          input='nullsrc=s=64x17:r=1:d=5,format=yuv420p,geq=lum=128:cb=64+64*eq(Y\,H-1)*min(N\,2):cr=128,freezedetect=n=0:d=2'
-          probe "$input" odd
-          probe "${input/64x17/64x18}" even
-          probe "${input/64+64/64+0}" static
-          probe "${input/420p/444p}" full
-          grep -Fx 'pts=2|tag:lavfi.freezedetect.freeze_start=0' "$RUNNER_TEMP/odd"
-          grep -Fx 'pts=4|tag:lavfi.freezedetect.freeze_start=2' "$RUNNER_TEMP/even"
-          grep -Fx 'pts=2|tag:lavfi.freezedetect.freeze_start=0' "$RUNNER_TEMP/static"
-          grep -Fx 'pts=4|tag:lavfi.freezedetect.freeze_start=2' "$RUNNER_TEMP/full"
+          cat >> tests/fate/filter-video.mak.tmp <<'END_CASE'
+          # Only the bottom Cb row changes until pts=2, then the picture freezes.
+          FATE_FILTER_FFPROBE-$(call ALLYES, FFPROBE LAVFI_INDEV WRAPPED_AVFRAME_DECODER NULLSRC_FILTER FORMAT_FILTER GEQ_FILTER FREEZEDETECT_FILTER) += fate-filter-metadata-freezedetect-odd
+          fate-filter-metadata-freezedetect-odd: CMD = run $(FILTER_METADATA_COMMAND) "nullsrc=s=64x17:r=1:d=5,format=yuv420p,geq=lum=128:cb=64+64*eq(Y\,H-1)*min(N\,2):cr=128,freezedetect=n=0:d=2"
+          END_CASE
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('tests/fate/filter-video.mak')
+          s = p.read_text()
+          token = 'SIGNALSTATS_DEPS = '
+          assert s.count(token) == 1
+          p.write_text(s.replace(token, Path(str(p)+'.tmp').read_text() + '\n' + token))
+          PY
+          cat > tests/ref/fate/filter-metadata-freezedetect-odd <<'END_REF'
+          pts=0
+          pts=1
+          pts=2
+          pts=3
+          pts=4|tag:lavfi.freezedetect.freeze_start=2
+          END_REF
+          make -j"$(nproc)" SAMPLES="$PWD" fate-filter-metadata-freezedetect > "$RUNNER_TEMP/existing" 2>&1 || { tail -50 "$RUNNER_TEMP/existing"; exit 1; }
+          tail -3 "$RUNNER_TEMP/existing"
+          rc=0
+          make fate-filter-metadata-freezedetect-odd 2>&1 | tee "$RUNNER_TEMP/odd" || rc=$?
+          test "$rc" != 0
+          grep -F 'pts=2|tag:lavfi.freezedetect.freeze_start=0' "$RUNNER_TEMP/odd"
+          grep -F 'pts=4|tag:lavfi.freezedetect.freeze_start=2' "$RUNNER_TEMP/odd"
+          git diff --exit-code -- libavfilter
